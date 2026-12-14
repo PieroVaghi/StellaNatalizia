@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Controllo Lampada ESP32</title>
+  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --on: #22c55e;
+      --off: #ef4444;
+      --border: #334155;
+    }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body {
+      margin: 0; padding: 20px; background: var(--bg); color: var(--text);
+      display: flex; justify-content: center;
+    }
+    .container { width: 100%; max-width: 540px; display: flex; flex-direction: column; gap: 16px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 14px; padding: 18px;
+    }
+    h1 { font-size: 1.35rem; margin: 0 0 8px 0; }
+    h2 { font-size: 1.05rem; margin: 0 0 12px 0; color: var(--accent); }
+    .status-bar {
+      display: flex; justify-content: space-between; align-items: center;
+      font-size: 0.85rem; color: var(--muted);
+    }
+    .badge {
+      padding: 4px 10px; border-radius: 999px; font-weight: 600; font-size: 0.8rem;
+    }
+    .badge.connected { background: rgba(34, 197, 94, 0.2); color: var(--on); }
+    .badge.disconnected { background: rgba(239, 68, 68, 0.2); color: var(--off); }
+    .lamp-state {
+      text-align: center; padding: 16px 0; font-size: 1.5rem; font-weight: 700;
+    }
+    .lamp-on { color: var(--on); }
+    .lamp-off { color: var(--muted); }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; }
+    button {
+      cursor: pointer; border: none; border-radius: 10px; padding: 12px 16px;
+      font-weight: 600; font-size: 0.95rem; transition: opacity 0.15s;
+    }
+    button:hover { opacity: 0.9; }
+    .btn-on { background: var(--on); color: #052e16; flex: 1; }
+    .btn-off { background: var(--off); color: #fff; flex: 1; }
+    .btn-primary { background: var(--accent); color: #082f49; }
+    .btn-secondary { background: #334155; color: var(--text); }
+    .btn-danger { background: transparent; color: var(--off); border: 1px solid var(--off); padding: 6px 10px; font-size: 0.8rem; }
+    input, select {
+      background: #0f172a; border: 1px solid var(--border); color: var(--text);
+      padding: 10px 12px; border-radius: 8px; font-size: 0.95rem;
+    }
+    input[type="number"] { width: 100px; }
+    .days { display: flex; gap: 6px; margin: 10px 0; flex-wrap: wrap; }
+    .day-btn {
+      padding: 6px 10px; border-radius: 8px; background: #0f172a;
+      border: 1px solid var(--border); color: var(--muted); font-size: 0.8rem;
+    }
+    .day-btn.active { background: var(--accent); color: #082f49; border-color: var(--accent); }
+    .schedule-item {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 10px 0; border-bottom: 1px solid var(--border);
+    }
+    .schedule-item:last-child { border-bottom: none; }
+    .small { font-size: 0.8rem; color: var(--muted); }
+    details summary { cursor: pointer; color: var(--muted); font-size: 0.9rem; }
+    .grid-form { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+    .grid-form input.full { grid-column: span 2; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <!-- Stato e Controllo Principale -->
+    <div class="card">
+      <div class="status-bar">
+        <h1>Lampada ESP32</h1>
+        <span id="connBadge" class="badge disconnected">Disconnesso</span>
+      </div>
+      <div id="lampStatus" class="lamp-state lamp-off">SPENTA</div>
+      <div id="countdownLabel" class="small" style="text-align:center; margin-bottom:12px;"></div>
+      <div class="row">
+        <button class="btn-on" onclick="sendCommand('ON')">Accendi</button>
+        <button class="btn-off" onclick="sendCommand('OFF')">Spegni</button>
+      </div>
+    </div>
+
+    <!-- Timer di spegnimento -->
+    <div class="card">
+      <h2>Timer di spegnimento</h2>
+      <div class="row" style="align-items: center;">
+        <input type="number" id="timerMinutes" min="1" max="1440" value="15" />
+        <span>minuti</span>
+        <button class="btn-primary" onclick="startAutoOffTimer()">Avvia con Timer</button>
+      </div>
+      <p class="small" style="margin: 8px 0 0 0;">
+        Accende la lampada e invia <code>autoOffSec</code> all'ESP32 per spegnerla allo scadere.
+      </p>
+    </div>
+
+    <!-- Accensioni programmate -->
+    <div class="card">
+      <h2>Accensioni programmate</h2>
+      <div class="row" style="align-items: center;">
+        <input type="time" id="schedTime" value="20:00" />
+        <input type="number" id="schedDuration" min="0" max="1440" placeholder="Durata min (0=no)" style="width:155px;" />
+        <button class="btn-primary" onclick="addSchedule()">Aggiungi</button>
+      </div>
+      <div class="days" id="daySelector">
+        <button type="button" class="day-btn active" data-day="1">Lun</button>
+        <button type="button" class="day-btn active" data-day="2">Mar</button>
+        <button type="button" class="day-btn active" data-day="3">Mer</button>
+        <button type="button" class="day-btn active" data-day="4">Gio</button>
+        <button type="button" class="day-btn active" data-day="5">Ven</button>
+        <button type="button" class="day-btn active" data-day="6">Sab</button>
+        <button type="button" class="day-btn active" data-day="0">Dom</button>
+      </div>
+      <div id="scheduleList"></div>
+      <p class="small" style="margin: 8px 0 0 0;">
+        Nota: le programmazioni qui sotto vengono eseguite dal browser finché questa scheda resta aperta.
+      </p>
+    </div>
+
+    <!-- Configurazione Broker MQTT -->
+    <div class="card">
+      <details>
+        <summary>Impostazioni Broker MQTT (salvate solo nel tuo browser)</summary>
+        <div class="grid-form">
+          <input class="full" id="mqttUrl" placeholder="wss://tuo-cluster.s1.eu.hivemq.cloud:8884/mqtt" />
+          <input id="mqttUser" placeholder="Username MQTT" />
+          <input id="mqttPass" type="password" placeholder="Password MQTT" />
+          <input id="topicCmd" placeholder="Topic comandi (es. casa/lampada/cmd)" />
+          <input id="topicState" placeholder="Topic stato (es. casa/lampada/state)" />
+          <button class="btn-primary full" onclick="saveAndConnect()">Salva e Connetti</button>
+        </div>
+      </details>
+    </div>
+  </div>
+
+  <script>
+    let client = null;
+    let countdownInterval = null;
+    let countdownEnd = null;
+    let lastTriggeredMinute = "";
+
+    const DAY_NAMES = ["Dom", "Lun", "Mar", "Mer", "Gio", "Ven", "Sab"];
+
+    // Gestione selezione giorni
+    document.querySelectorAll("#daySelector .day-btn").forEach(btn => {
+      btn.addEventListener("click", () => btn.classList.toggle("active"));
+    });
+
+    function loadSettings() {
+      const cfg = JSON.parse(localStorage.getItem("esp32_mqtt_cfg") || "{}");
+      document.getElementById("mqttUrl").value = cfg.url || "";
+      document.getElementById("mqttUser").value = cfg.user || "";
+      document.getElementById("mqttPass").value = cfg.pass || "";
+      document.getElementById("topicCmd").value = cfg.topicCmd || "casa/lampada/cmd";
+      document.getElementById("topicState").value = cfg.topicState || "casa/lampada/state";
+      if (cfg.url) connectMqtt(cfg);
+    }
+
+    function saveAndConnect() {
+      const cfg = {
+        url: document.getElementById("mqttUrl").value.trim(),
+        user: document.getElementById("mqttUser").value.trim(),
+        pass: document.getElementById("mqttPass").value,
+        topicCmd: document.getElementById("topicCmd").value.trim() || "casa/lampada/cmd",
+        topicState: document.getElementById("topicState").value.trim() || "casa/lampada/state"
+      };
+      localStorage.setItem("esp32_mqtt_cfg", JSON.stringify(cfg));
+      connectMqtt(cfg);
+    }
+
+    function connectMqtt(cfg) {
+      if (client) client.end(true);
+      const badge = document.getElementById("connBadge");
+      badge.textContent = "Connessione...";
+      badge.className = "badge disconnected";
+
+      client = mqtt.connect(cfg.url, {
+        username: cfg.user || undefined,
+        password: cfg.pass || undefined,
+        clientId: "webapp-" + Math.random().toString(16).slice(2, 8),
+        reconnectPeriod: 3000
+      });
+
+      client.on("connect", () => {
+        badge.textContent = "Connesso";
+        badge.className = "badge connected";
+        client.subscribe(cfg.topicState);
+      });
+
+      client.on("close", () => {
+        badge.textContent = "Disconnesso";
+        badge.className = "badge disconnected";
+      });
+
+      client.on("message", (topic, payload) => {
+        if (topic === cfg.topicState) {
+          try {
+            const data = JSON.parse(payload.toString());
+            updateLampUI(data.state === "ON");
+          } catch (e) {}
+        }
+      });
+    }
+
+    function updateLampUI(isOn) {
+      const el = document.getElementById("lampStatus");
+      el.textContent = isOn ? "ACCESA" : "SPENTA";
+      el.className = "lamp-state " + (isOn ? "lamp-on" : "lamp-off");
+      if (!isOn) clearCountdown();
+    }
+
+    function sendCommand(state, autoOffSec = 0) {
+      const cfg = JSON.parse(localStorage.getItem("esp32_mqtt_cfg") || "{}");
+      if (!client || !client.connected) {
+        alert("Connetti prima il broker MQTT nelle impostazioni in basso.");
+        return;
+      }
+      const payload = autoOffSec > 0 ? { state, autoOffSec } : { state };
+      client.publish(cfg.topicCmd || "casa/lampada/cmd", JSON.stringify(payload));
+      updateLampUI(state === "ON");
+    }
+
+    function startAutoOffTimer(customMinutes = null) {
+      const mins = customMinutes !== null
+        ? customMinutes
+        : parseInt(document.getElementById("timerMinutes").value, 10);
+      if (!mins || mins <= 0) return;
+
+      const sec = mins * 60;
+      sendCommand("ON", sec);
+      startCountdownUI(sec);
+    }
+
+    function startCountdownUI(seconds) {
+      clearCountdown();
+      countdownEnd = Date.now() + seconds * 1000;
+      const label = document.getElementById("countdownLabel");
+
+      countdownInterval = setInterval(() => {
+        const left = Math.max(0, Math.round((countdownEnd - Date.now()) / 1000));
+        if (left <= 0) {
+          clearCountdown();
+          return;
+        }
+        const m = Math.floor(left / 60);
+        const s = String(left % 60).padStart(2, "0");
+        label.textContent = `Spegnimento automatico tra ${m}:${s}`;
+      }, 1000);
+    }
+
+    function clearCountdown() {
+      if (countdownInterval) clearInterval(countdownInterval);
+      countdownInterval = null;
+      document.getElementById("countdownLabel").textContent = "";
+    }
+
+    // Gestione programmazioni
+    function getSchedules() {
+      return JSON.parse(localStorage.getItem("esp32_schedules") || "[]");
+    }
+
+    function saveSchedules(list) {
+      localStorage.setItem("esp32_schedules", JSON.stringify(list));
+      renderSchedules();
+    }
+
+    function addSchedule() {
+      const time = document.getElementById("schedTime").value;
+      const duration = parseInt(document.getElementById("schedDuration").value, 10) || 0;
+      const days = Array.from(document.querySelectorAll("#daySelector .day-btn.active"))
+        .map(b => parseInt(b.dataset.day, 10));
+
+      if (!time || days.length === 0) {
+        alert("Seleziona un orario e almeno un giorno.");
+        return;
+      }
+
+      const list = getSchedules();
+      list.push({ id: Date.now(), time, duration, days });
+      saveSchedules(list);
+    }
+
+    function deleteSchedule(id) {
+      saveSchedules(getSchedules().filter(s => s.id !== id));
+    }
+
+    function renderSchedules() {
+      const container = document.getElementById("scheduleList");
+      const list = getSchedules();
+      if (list.length === 0) {
+        container.innerHTML = `<p class="small">Nessuna accensione programmata.</p>`;
+        return;
+      }
+      container.innerHTML = list.map(s => {
+        const dayLabels = s.days.map(d => DAY_NAMES[d]).join(", ");
+        const durText = s.duration > 0 ? ` · Spegni dopo ${s.duration} min` : "";
+        return `
+          <div class="schedule-item">
+            <div>
+              <strong>${s.time}</strong>
+              <div class="small">${dayLabels}${durText}</div>
+            </div>
+            <button class="btn-danger" onclick="deleteSchedule(${s.id})">Elimina</button>
+          </div>
+        `;
+      }).join("");
+    }
+
+    // Controllo ogni secondo per le accensioni programmate
+    setInterval(() => {
+      const now = new Date();
+      const hh = String(now.getHours()).padStart(2, "0");
+      const mm = String(now.getMinutes()).padStart(2, "0");
+      const currentHHMM = `${hh}:${mm}`;
+      const currentDay = now.getDay();
+      const stamp = `${now.toDateString()}-${currentHHMM}`;
+
+      if (stamp === lastTriggeredMinute) return;
+
+      const list = getSchedules();
+      list.forEach(s => {
+        if (s.time === currentHHMM && s.days.includes(currentDay)) {
+          lastTriggeredMinute = stamp;
+          if (s.duration > 0) {
+            startAutoOffTimer(s.duration);
+          } else {
+            sendCommand("ON");
+          }
+        }
+      });
+    }, 1000);
+
+    loadSettings();
+    renderSchedules();
+  </script>
+</body>
+</html>
